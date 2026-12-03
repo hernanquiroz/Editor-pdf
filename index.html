@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Calificador de PDF</title>
+<!--
+  CALIFICADOR DE EXÁMENES EN PDF
+  Cómo usarlo:
+  1. Guarda este archivo como "calificador.html" y ábrelo en Chrome/Edge/Firefox.
+  2. Carga un PDF (uno o varios exámenes, cada página se califica por separado).
+  3. Herramientas: lápiz, resaltador, texto, ✓, ✗, caja de puntos, goma (borra trazos).
+  4. Escribe la nota total en el panel y pulsa "Guardar PDF corregido".
+  Requiere internet la primera vez (carga pdf.js y pdf-lib desde CDN).
+-->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<style>
+  :root { --bg:#0f172a; --panel:#1e293b; --accent:#3b82f6; --ok:#22c55e; --bad:#ef4444; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:system-ui,sans-serif; background:var(--bg); color:#e2e8f0; display:flex; flex-direction:column; height:100vh; }
+  header { display:flex; align-items:center; gap:12px; padding:10px 16px; background:var(--panel); flex-wrap:wrap; }
+  header h1 { font-size:16px; margin-right:auto; }
+  .btn, .tool { background:#334155; color:#e2e8f0; border:none; border-radius:6px; padding:8px 12px; cursor:pointer; font-size:14px; }
+  .btn:hover, .tool:hover { background:#475569; }
+  .tool.active { background:var(--accent); }
+  .tool.ok { background:var(--ok); color:#052e16; }
+  .tool.bad { background:var(--bad); color:#fff; }
+  input[type=file] { display:none; }
+  #score { width:90px; padding:8px; border-radius:6px; border:1px solid #475569; background:#0f172a; color:#e2e8f0; }
+  #main { flex:1; display:flex; overflow:hidden; }
+  #sidebar { width:190px; background:var(--panel); padding:12px; overflow:auto; flex-shrink:0; }
+  #sidebar img { width:100%; margin-bottom:8px; cursor:pointer; border:2px solid transparent; border-radius:4px; display:block; }
+  #sidebar img.current { border-color:var(--accent); }
+  #viewerWrap { flex:1; overflow:auto; display:flex; justify-content:center; padding:16px; }
+  #pageBox { position:relative; }
+  #pdfCanvas, #inkCanvas { position:absolute; top:0; left:0; }
+  #inkCanvas { cursor:crosshair; }
+  #commentBox { position:absolute; min-width:120px; background:#fffbe6; color:#111; border:1px solid #eab308; border-radius:4px; padding:4px 8px; font-size:13px; box-shadow:0 2px 6px rgba(0,0,0,.4); }
+  #status { padding:6px 16px; font-size:12px; color:#94a3b8; background:var(--panel); }
+  .size { width:60px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>📝 Calificador de PDF</h1>
+  <button class="btn" onclick="document.getElementById('file').click()">📂 Cargar PDF</button>
+  <input type="file" id="file" accept="application/pdf" />
+  <button class="tool active" data-tool="pen">✏️ Lápiz</button>
+  <button class="tool" data-tool="highlight">🖍️</button>
+  <button class="tool" data-tool="text">💬 Texto</button>
+  <button class="tool ok" data-tool="check">✔</button>
+  <button class="tool bad" data-tool="cross">✘</button>
+  <button class="tool" data-tool="points">🟦 Puntos</button>
+  <button class="tool" data-tool="erase">🧽 Goma</button>
+  <select id="color" class="btn"><option value="#e11d48">Rojo</option><option value="#2563eb">Azul</option><option value="#16a34a">Verde</option><option value="#111827">Negro</option></select>
+  <input type="number" id="width" class="size" value="3" min="1" max="20" title="Grosor" />
+  <input type="text" id="score" placeholder="Nota: 8.5/10" />
+  <button class="btn" id="saveBtn" style="background:var(--ok);color:#052e16">💾 Guardar PDF</button>
+</header>
+<div id="main">
+  <div id="sidebar"></div>
+  <div id="viewerWrap"><div id="pageBox"><canvas id="pdfCanvas"></canvas><canvas id="inkCanvas"></canvas></div></div>
+</div>
+<div id="status">Carga un PDF para empezar. Cada página guarda sus anotaciones por separado.</div>
+
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+const $ = s => document.querySelector(s);
+const pdfC = $("#pdfCanvas"), inkC = $("#inkCanvas");
+const pctx = pdfC.getContext("2d"), ictx = inkC.getContext("2d");
+let pdfDoc = null, page = 1, scale = 1.6, tool = "pen";
+// por página: { strokes:[{points,color,width,mode}], items:[{type:'text'|'check'|'cross'|'points',x,y,text,color,w,h}] }
+let pagesData = [];
+let drawing = false, curStroke = null, dragItem = null, moveOff = null;
+
+$("#file").addEventListener("change", async e => {
+  const f = e.target.files[0]; if (!f) return;
+  pdfDoc = await pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise;
+  pagesData = Array.from({ length: pdfDoc.numPages }, () => ({ strokes: [], items: [] }));
+  buildThumbs(); await renderPage(1);
+  $("#status").textContent = `PDF cargado: ${pdfDoc.numPages} páginas.`;
+});
+
+function buildThumbs() {
+  const sb = $("#sidebar"); sb.innerHTML = "";
+  for (let i = 1; i <= pdfDoc.numPages; i++) {
+    const img = document.createElement("img");
+    img.dataset.page = i; img.title = "Página " + i;
+    img.onclick = () => renderPage(i);
+    sb.appendChild(img);
+    pdfDoc.getPage(i).then(async p => {
+      const vp = p.getViewport({ scale: 0.2 });
+      const t = document.createElement("canvas"); t.width = vp.width; t.height = vp.height;
+      await p.render({ canvasContext: t.getContext("2d"), viewport: vp }).promise;
+      img.src = t.toDataURL();
+    });
+  }
+}
+
+async function renderPage(n) {
+  page = n;
+  const p = await pdfDoc.getPage(n);
+  const vp = p.getViewport({ scale });
+  pdfC.width = inkC.width = vp.width; pdfC.height = inkC.height = vp.height;
+  await p.render({ canvasContext: pctx, viewport: vp }).promise;
+  redraw();
+  document.querySelectorAll("#sidebar img").forEach(i => i.classList.toggle("current", +i.dataset.page === n));
+  $("#status").textContent = `Página ${n} de ${pdfDoc.numPages}`;
+}
+
+function redraw() {
+  const d = pagesData[page - 1]; if (!d) return;
+  ictx.clearRect(0, 0, inkC.width, inkC.height);
+  d.strokes.forEach(s => {
+    ictx.strokeStyle = s.color; ictx.lineWidth = s.width; ictx.lineCap = "round"; ictx.lineJoin = "round";
+    if (s.mode === "highlight") { ictx.globalAlpha = 0.35; ictx.lineWidth = s.width * 6; }
+    ictx.beginPath();
+    s.points.forEach((pt, i) => i ? ictx.lineTo(pt.x, pt.y) : ictx.moveTo(pt.x, pt.y));
+    ictx.stroke(); ictx.globalAlpha = 1;
+  });
+  d.items.forEach(it => {
+    ictx.font = "bold 20px system-ui"; ictx.textBaseline = "top";
+    if (it.type === "text" || it.type === "points") {
+      const w = ictx.measureText(it.text).width + 12;
+      it.w = w; it.h = 28;
+      ictx.fillStyle = it.type === "points" ? "#2563eb" : "#fffbe6";
+      ictx.strokeStyle = it.type === "points" ? "#2563eb" : "#eab308";
+      ictx.fillRect(it.x - 6, it.y - 4, w, 28); ictx.strokeRect(it.x - 6, it.y - 4, w, 28);
+      ictx.fillStyle = it.type === "points" ? "#fff" : "#111"; ictx.fillText(it.text, it.x, it.y);
+    } else {
+      ictx.fillStyle = ictx.strokeStyle = it.color; it.w = 26; it.h = 26;
+      ictx.lineWidth = 4;
+      if (it.type === "check") { ictx.beginPath(); ictx.moveTo(it.x, it.y + 14); ictx.lineTo(it.x + 9, it.y + 23); ictx.lineTo(it.x + 25, it.y + 3); ictx.stroke(); }
+      else { ictx.beginPath(); ictx.moveTo(it.x, it.y); ictx.lineTo(it.x + 24, it.y + 24); ictx.moveTo(it.x + 24, it.y); ictx.lineTo(it.x, it.y + 24); ictx.stroke(); }
+    }
+  });
+}
+
+function pos(e) { const r = inkC.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+function hit(x, y) {
+  const d = pagesData[page - 1];
+  for (let i = d.items.length - 1; i >= 0; i--) {
+    const it = d.items[i], w = it.w || 26, h = it.h || 26;
+    if (x >= it.x - 8 && x <= it.x + w + 8 && y >= it.y - 8 && y <= it.y + h + 8) return it;
+  }
+  return null;
+}
+
+inkC.addEventListener("pointerdown", e => {
+  if (!pdfDoc) return;
+  const { x, y } = pos(e); const d = pagesData[page - 1];
+  if (tool === "erase") {
+    const it = hit(x, y);
+    if (it) { d.items.splice(d.items.indexOf(it), 1); redraw(); return; }
+    d.strokes = d.strokes.filter(s => !s.points.some(p => Math.hypot(p.x - x, p.y - y) < 15));
+    redraw(); return;
+  }
+  if (tool === "text" || tool === "points") {
+    let txt = prompt(tool === "points" ? "Puntos de esta pregunta (ej: 1.5/2):" : "Comentario:");
+    if (txt === null) return;
+    if (tool === "points" && !txt) return;
+    d.items.push({ type: tool, x, y, text: txt, color: $("#color").value });
+    redraw(); return;
+  }
+  if (tool === "check" || tool === "cross") { d.items.push({ type: tool, x, y, color: $("#color").value }); redraw(); return; }
+  drawing = true; inkC.setPointerCapture(e.pointerId);
+  curStroke = { mode: tool, color: $("#color").value, width: +$("#width").value, points: [{ x, y }] };
+});
+inkC.addEventListener("pointermove", e => {
+  if (drawing && curStroke) {
+    const p = pos(e); curStroke.points.push(p);
+    const d = pagesData[page - 1];
+    // dibujo incremental
+    const pts = curStroke.points, n = pts.length;
+    ictx.strokeStyle = curStroke.color; ictx.lineCap = "round"; ictx.lineJoin = "round";
+    ictx.lineWidth = curStroke.mode === "highlight" ? curStroke.width * 6 : curStroke.width;
+    if (curStroke.mode === "highlight") ictx.globalAlpha = 0.35;
+    ictx.beginPath(); ictx.moveTo(pts[n - 2].x, pts[n - 2].y); ictx.lineTo(p.x, p.y); ictx.stroke();
+    ictx.globalAlpha = 1;
+  }
+});
+inkC.addEventListener("pointerup", () => {
+  if (drawing && curStroke) { pagesData[page - 1].strokes.push(curStroke); curStroke = null; }
+  drawing = false;
+});
+
+document.querySelectorAll(".tool").forEach(t => t.onclick = () => {
+  document.querySelectorAll(".tool").forEach(x => x.classList.remove("active"));
+  t.classList.add("active"); tool = t.dataset.tool;
+});
+
+// ---- Guardar PDF con anotaciones (pdf-lib) ----
+$("#saveBtn").onclick = async () => {
+  if (!pdfDoc) { alert("Primero carga un PDF."); return; }
+  const { PDFDocument, rgb, StandardFonts } = PDFLib;
+  const out = await PDFDocument.load(await pdfDoc.getData());
+  const font = await out.embedFont(StandardFonts.HelveticaBold);
+  const k = 1 / scale; // coordenadas canvas -> puntos PDF
+  const score = $("#score").value.trim();
+  pagesData.forEach((d, i) => {
+    const pg = out.getPage(i);
+    const { height: H } = pg.getSize();
+    const Y = y => H - y * k; // origen PDF abajo-izquierda
+    d.strokes.forEach(s => {
+      const pts = s.points; if (pts.length < 2) return;
+      const svg = pts.map((p, j) => `${j ? "L" : "M"} ${p.x * k} ${Y(p.y)} `).join("") + "Z";
+      const op = s.mode === "highlight"
+        ? { opacity: 0.3, thickness: s.width * 6 * k, color: hex(s.color), borderLineCap: 0 }
+        : { thickness: s.width * k, color: hex(s.color), borderLineCap: 0 };
+      pg.drawSvgPath(svg.replace(/Z$/, ""), op);
+    });
+    d.items.forEach(it => {
+      const w = it.w || 26, h = it.h || 26;
+      if (it.type === "text" || it.type === "points") {
+        pg.drawRectangle({ x: it.x * k - 6 * k, y: Y(it.y + h), width: (w + 12) * k, height: h * k,
+          color: it.type === "points" ? hex("#2563eb") : hex("#fffbe6"), borderColor: hex("#eab308"), borderWidth: it.type === "text" ? 0.8 : 0 });
+        pg.drawText(it.text, { x: it.x * k, y: Y(it.y + 22), size: 14 * (1 / 1), font, color: it.type === "points" ? rgb(1, 1, 1) : rgb(0.05, 0.05, 0.1) });
+      } else if (it.type === "check") {
+        pg.drawSvgPath(`M ${it.x * k} ${Y(it.y + 14)} L ${(it.x + 9) * k} ${Y(it.y + 23)} L ${(it.x + 25) * k} ${Y(it.y + 3)}`,
+          { thickness: 3, color: hex(it.color), borderLineCap: 0 });
+      } else {
+        pg.drawSvgPath(`M ${it.x * k} ${Y(it.y)} L ${(it.x + 24) * k} ${Y(it.y + 24)} M ${(it.x + 24) * k} ${Y(it.y)} L ${it.x * k} ${Y(it.y + 24)}`,
+          { thickness: 3, color: hex(it.color), borderLineCap: 0 });
+      }
+    });
+    if (score && i === 0) {
+      const tw = font.widthOfTextAtSize("Calificación: " + score, 18);
+      pg.drawRectangle({ x: pg.getWidth() - tw - 30, y: 12, width: tw + 16, height: 28, color: hex("#16a34a") });
+      pg.drawText("Calificación: " + score, { x: pg.getWidth() - tw - 22, y: 20, size: 18, font, color: rgb(1, 1, 1) });
+    }
+  });
+  const bytes = await out.save();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+  a.download = "corregido.pdf"; a.click();
+};
+function hex(h) { const n = parseInt(h.slice(1), 16); return PDFLib.rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255); }
+
+// zoom con Ctrl+rueda
+$("#viewerWrap").addEventListener("wheel", async e => {
+  if (!e.ctrlKey || !pdfDoc) return;
+  e.preventDefault();
+  scale = Math.min(4, Math.max(0.6, scale + (e.deltaY < 0 ? 0.2 : -0.2)));
+  await renderPage(page);
+}, { passive: false });
+</script>
+</body>
+</html>
