@@ -35,7 +35,9 @@
   #viewerWrap { flex:1; overflow:auto; display:flex; justify-content:center; padding:16px; }
   #pageBox { position:relative; }
   #pdfCanvas, #inkCanvas { position:absolute; top:0; left:0; }
-  #inkCanvas { cursor:crosshair; }
+  #inkCanvas { cursor:crosshair; touch-action:none; -webkit-user-select:none; user-select:none; }
+  #viewerWrap { overscroll-behavior:contain; }
+  body { overscroll-behavior:none; }
   #commentBox { position:absolute; min-width:120px; background:#fffbe6; color:#111; border:1px solid #eab308; border-radius:4px; padding:4px 8px; font-size:13px; box-shadow:0 2px 6px rgba(0,0,0,.4); }
   #status { padding:6px 16px; font-size:12px; color:#94a3b8; background:var(--panel); }
   .size { width:60px; }
@@ -148,6 +150,7 @@ function hit(x, y) {
 }
 
 inkC.addEventListener("pointerdown", e => {
+  e.preventDefault();
   if (!pdfDoc) return;
   const { x, y } = pos(e); const d = pagesData[page - 1];
   if (tool === "erase") {
@@ -168,6 +171,7 @@ inkC.addEventListener("pointerdown", e => {
   curStroke = { mode: tool, color: $("#color").value, width: +$("#width").value, points: [{ x, y }] };
 });
 inkC.addEventListener("pointermove", e => {
+  e.preventDefault();
   if (drawing && curStroke) {
     const p = pos(e); curStroke.points.push(p);
     const d = pagesData[page - 1];
